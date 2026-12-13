@@ -1,0 +1,19 @@
+<!--
+  Thêm vào ossec.conf của Wazuh Agent trên Windows:
+    C:\Program Files (x86)\ossec-agent\ossec.conf
+  Khối <localfile> PHẢI nằm bên trong <ossec_config>; đặt ngoài sẽ gây lỗi
+  "ERROR (1230) Invalid element 'localfile'" và agent chuyển sang Disconnected.
+  Sau khi sửa: Restart-Service WazuhSvc
+-->
+
+<!-- Đọc kênh sự kiện của Sysmon (cấu hình SwiftOnSecurity/sysmon-config) -->
+<localfile>
+  <location>Microsoft-Windows-Sysmon/Operational</location>
+  <log_format>eventchannel</log_format>
+</localfile>
+
+<!-- Đọc nhật ký Active Response; agent Windows thường đã có sẵn khối này, chỉ thêm nếu thiếu -->
+<localfile>
+  <location>active-response\active-responses.log</location>
+  <log_format>syslog</log_format>
+</localfile>

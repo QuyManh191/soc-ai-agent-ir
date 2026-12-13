@@ -1,0 +1,16 @@
+<!--
+  Khối integration chuyển cảnh báo từ Wazuh Manager sang n8n.
+  Thêm vào bên trong <ossec_config> của tệp cấu hình Manager.
+  Với wazuh-docker single-node, sửa trên máy chủ (không sửa trong container):
+    wazuh-docker/single-node/config/wazuh_cluster/wazuh_manager.conf
+  rồi khởi động lại: docker compose restart wazuh.manager
+
+  Lọc theo rule_id thay vì <level> để tránh đẩy hàng trăm cảnh báo mức trung bình mỗi ngày sang n8n.
+  192.168.2.128: địa chỉ VMnet2 của Kali, nơi chạy n8n; thay theo môi trường của bạn.
+-->
+<integration>
+  <name>custom-n8n.py</name>
+  <hook_url>http://192.168.2.128:5678/webhook/wazuh-alert</hook_url>
+  <rule_id>100101,100102,100110,100111</rule_id>
+  <alert_format>json</alert_format>
+</integration>

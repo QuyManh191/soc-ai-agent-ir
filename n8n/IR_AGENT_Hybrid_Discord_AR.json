@@ -1,0 +1,992 @@
+{
+  "name": "IR AGENT 08/10 - Hybrid + Discord + AR",
+  "nodes": [
+    {
+      "parameters": {
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chatTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -2400,
+        -32
+      ],
+      "id": "6f2c9c0a-dfc5-447a-acde-4f8479f9481a",
+      "name": "Chat (test thủ công)",
+      "webhookId": "e5777485-e567-4a60-9dfc-8739968c0729"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "wazuh-alert",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -2336,
+        400
+      ],
+      "id": "8f09b22b-bcc6-4f89-9c81-4b92658a3121",
+      "name": "Webhook Wazuh",
+      "webhookId": "5cc1a2fb-4218-485d-b0ad-25bd2d3f587c"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Chuẩn hóa đầu vào (Wazuh alert JSON từ Webhook, hoặc văn bản từ Chat) + trích IoC bằng regex\nconst PRIVATE = /^(10\\.|127\\.|0\\.|169\\.254\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.)/;\nconst uniq = a => [...new Set(a.filter(Boolean))];\nconst IP_RE = /\\b(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\b/g;\nconst HASH_RE = /\\b(?:[a-fA-F0-9]{64}|[a-fA-F0-9]{40}|[a-fA-F0-9]{32})\\b/g;\n\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  let raw = j.body ?? j.chatInput ?? j;\n  let alert = null, text = '';\n  if (typeof raw === 'string') {\n    text = raw;\n    try { const p = JSON.parse(raw); if (p && typeof p === 'object') alert = p; } catch (e) {}\n  } else {\n    alert = raw;\n  }\n  if (alert) text = JSON.stringify(alert);\n\n  const a = alert?._source ?? alert ?? {};   // nhận cả bản copy từ Dashboard (_source)\n  const clean = v => (typeof v === 'string' ? v.replace(/\\\\\\\\/g, '\\\\') : v); // Wazuh nhân đôi dấu \\\n  const ed0 = a.data?.win?.eventdata ?? {};\n  const ed = Object.fromEntries(Object.entries(ed0).map(([k, v]) => [k, clean(v)]));\n  const lfc = a.data?.win?.logFileCleared ?? {};\n  const mitre = a.rule?.mitre ?? {};\n  const ips = uniq(text.match(IP_RE) || []);\n  const techniques = uniq([...(mitre.id || []), ...(text.match(/\\bT\\d{4}(?:\\.\\d{3})?\\b/g) || [])]);\n  const hashes = uniq((text.match(HASH_RE) || []).map(h => h.toLowerCase()));\n  const cves = uniq((text.match(/CVE-\\d{4}-\\d{4,7}/gi) || []).map(c => c.toUpperCase()));\n\n  // Là cảnh báo nếu là JSON có rule, hoặc văn bản nhắc tới alert/rule kèm kỹ thuật/IoC\n  const isAlert = !!a.rule || (/(wazuh|alert|rule\\s*\\d)/i.test(text) && (techniques.length + ips.length + hashes.length) > 0);\n\n  out.push({ json: {\n    is_alert: isAlert,\n    input_text: text.slice(0, 4000),\n    rule_id: a.rule?.id ?? (text.match(/rule\\s*(\\d{3,6})/i) || [])[1],\n    rule_level: a.rule?.level ?? (text.match(/level\\s*(\\d{1,2})/i) || [])[1],\n    rule_description: a.rule?.description,\n    mitre_technique: (mitre.technique || []).join(', '),\n    agent_name: a.agent?.name,\n    agent_ip: a.agent?.ip,\n    mitre_ids: techniques,\n    mitre_tactics: mitre.tactic || [],\n    process: ed.image,\n    command_line: ed.commandLine,\n    registry_key: ed.targetObject,\n    registry_value: ed.details,\n    event_id: a.data?.win?.system?.eventID,\n    computer: a.data?.win?.system?.computer,\n    user: ed.user ?? (lfc.subjectUserName ? `${lfc.subjectDomainName}\\\\${lfc.subjectUserName}` : undefined) ?? a.data?.dstuser,\n    ips_public: ips.filter(i => !PRIVATE.test(i)),\n    ips_private: ips.filter(i => PRIVATE.test(i)),\n    hashes,\n    cves,\n  }});\n}\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1968,
+        272
+      ],
+      "id": "16a06e71-728a-41dc-b80d-e6b0335cb7c7",
+      "name": "Chuẩn hóa alert"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Enrichment tất định: tra MITRE (ChromaDB), VirusTotal, Shodan, NVD cho đúng IoC có trong alert.\n// Agent nhận kết quả này như dữ kiện đã xác minh, không tự gọi tool TI.\nconst CFG = {\n  VT_KEY: '<VIRUSTOTAL_API_KEY>',\n  SHODAN_KEY: '<SHODAN_API_KEY>',\n  CHROMA: 'http://<CHROMA_HOST>:8000', // giống Base URL trong credential \"ChromaDB Self-Hosted account\"\n  MAX_IP: 3,\n  MAX_HASH: 3,\n};\nconst CHROMA_DB = `${CFG.CHROMA}/api/v2/tenants/default_tenant/databases/default_database`;\n\nconst http = (opts) => this.helpers.httpRequest({ json: true, timeout: 20000, ...opts });\nasync function safe(fn) {\n  try { return await fn(); }\n  catch (e) {\n    const s = e.httpCode ?? e.response?.status ?? e.statusCode ?? e.cause?.response?.status;\n    return { error: String(s) === '404' ? 'Không có dữ liệu (404)' : `Lỗi tra cứu: ${s || e.message}` };\n  }\n}\n\nasync function mitreLookup(tid) {\n  const col = await http({ url: `${CHROMA_DB}/collections/mitre_attack` });\n  const base = `${CHROMA_DB}/collections/${col.id}/get`;\n  let r = await http({ method: 'POST', url: base, body: { where: { technique_id: tid }, include: ['documents', 'metadatas'] } });\n  if (!r.ids.length) { // mã cũ đã bị MITRE thu hồi (vd T1070.001 -> T1685.005)\n    r = await http({ method: 'POST', url: base, body: { where_document: { $contains: tid }, include: ['documents', 'metadatas'], limit: 20 } });\n    const k = r.metadatas.findIndex(m => (m.former_ids || '').split(', ').includes(tid));\n    if (k < 0) return { error: 'Không có trong cơ sở MITRE' };\n    return { doc: r.documents[k], meta: r.metadatas[k], note: `Mã ${tid} đã được MITRE thay bằng ${r.metadatas[k].technique_id}` };\n  }\n  return { doc: r.documents[0], meta: r.metadatas[0] };\n}\n\nasync function vtHash(h) {\n  const r = await http({ url: `https://www.virustotal.com/api/v3/files/${h}`, headers: { 'x-apikey': CFG.VT_KEY } });\n  const a = r.data.attributes, s = a.last_analysis_stats || {};\n  const total = (s.malicious || 0) + (s.suspicious || 0) + (s.undetected || 0) + (s.harmless || 0);\n  return { malicious: s.malicious, suspicious: s.suspicious, undetected: s.undetected, harmless: s.harmless, total,\n           name: a.meaningful_name, type: a.type_description,\n           label: a.popular_threat_classification?.suggested_threat_label };\n}\n\nasync function vtIp(ip) {\n  const r = await http({ url: `https://www.virustotal.com/api/v3/ip_addresses/${ip}`, headers: { 'x-apikey': CFG.VT_KEY } });\n  const a = r.data.attributes, s = a.last_analysis_stats || {};\n  return { malicious: s.malicious, suspicious: s.suspicious, harmless: s.harmless, undetected: s.undetected,\n           reputation: a.reputation, country: a.country, as_owner: a.as_owner };\n}\n\nasync function shodan(ip) {\n  try {\n    const r = await http({ url: `https://api.shodan.io/shodan/host/${ip}?key=${CFG.SHODAN_KEY}` });\n    return { ports: r.ports, org: r.org, hostnames: r.hostnames, vulns: Array.isArray(r.vulns) ? r.vulns : Object.keys(r.vulns || {}) };\n  } catch (e) { // dự phòng: InternetDB miễn phí\n    const r = await http({ url: `https://internetdb.shodan.io/${ip}` });\n    return { ports: r.ports, hostnames: r.hostnames, vulns: r.vulns, org: '(InternetDB)' };\n  }\n}\n\nasync function nvd(cve) {\n  const r = await http({ url: `https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${cve}` });\n  const c = r.vulnerabilities?.[0]?.cve;\n  if (!c) return { error: 'Không có dữ liệu' };\n  const m = c.metrics?.cvssMetricV31?.[0]?.cvssData || c.metrics?.cvssMetricV30?.[0]?.cvssData;\n  return { score: m?.baseScore, severity: m?.baseSeverity,\n           desc: (c.descriptions.find(d => d.lang === 'en')?.value || '').slice(0, 400) };\n}\n\nconst out = [];\nfor (const item of $input.all()) {\n  const a = item.json;\n  if (!a.is_alert) {\n    out.push({ json: { ...a, prompt: `LOẠI ĐẦU VÀO: CÂU HỎI\\n\\n${a.input_text}` } });\n    continue;\n  }\n  const L = [];\n  const t0 = Date.now();\n\n  for (const tid of a.mitre_ids.slice(0, 2)) {\n    const m = await safe(() => mitreLookup(tid));\n    if (m.error) { L.push(`[MITRE ATT&CK] ${tid}: ${m.error}`); continue; }\n    if (m.note) L.push(`[MITRE ATT&CK] ${m.note}`);\n    L.push(`[MITRE ATT&CK] ${m.meta.technique_id} - ${m.meta.name} | Tactic: ${m.meta.tactics}\\n${m.doc}`);\n  }\n  for (const h of a.hashes.slice(0, CFG.MAX_HASH)) {\n    const r = await safe(() => vtHash(h));\n    L.push(r.error ? `[VirusTotal - Hash] ${h}: ${r.error}`\n      : `[VirusTotal - Hash] ${h}: ${r.malicious}/${r.total} engine đánh giá độc hại (malicious ${r.malicious}, suspicious ${r.suspicious}, undetected ${r.undetected}, harmless ${r.harmless}); tên: ${r.name || 'Không có'}; loại: ${r.type || 'Không có'}; nhãn: ${r.label || 'Không có'}`);\n  }\n  for (const ip of a.ips_public.slice(0, CFG.MAX_IP)) {\n    const v = await safe(() => vtIp(ip));\n    L.push(v.error ? `[VirusTotal - IP] ${ip}: ${v.error}`\n      : `[VirusTotal - IP] ${ip}: malicious ${v.malicious}, suspicious ${v.suspicious}, harmless ${v.harmless}, undetected ${v.undetected}; reputation ${v.reputation}; ${v.as_owner || ''} (${v.country || ''})`);\n    const s = await safe(() => shodan(ip));\n    L.push(s.error ? `[Shodan] ${ip}: ${s.error}`\n      : `[Shodan] ${ip}: cổng mở ${(s.ports || []).join(', ') || 'Không có'}; tổ chức ${s.org || 'Không có'}; hostname ${(s.hostnames || []).join(', ') || 'Không có'}; CVE ${(s.vulns || []).slice(0, 5).join(', ') || 'Không có'}`);\n  }\n  for (const ip of a.ips_private) L.push(`[IP nội bộ] ${ip}: không tra cứu bên ngoài`);\n  for (const c of a.cves.slice(0, 3)) {\n    const r = await safe(() => nvd(c));\n    L.push(r.error ? `[NVD] ${c}: ${r.error}` : `[NVD] ${c}: CVSS ${r.score} ${r.severity}. ${r.desc}`);\n  }\n  if (!a.hashes.length) L.push('[VirusTotal - Hash] Không có hash trong cảnh báo');\n  if (!a.ips_public.length) L.push('[VirusTotal/Shodan] Không có IP public trong cảnh báo');\n  if (!a.cves.length) L.push('[NVD] Không có CVE trong cảnh báo');\n\n  const enrichment = L.join('\\n\\n');\n  const alertInfo = {\n    rule_id: a.rule_id, rule_level: a.rule_level, rule_description: a.rule_description,\n    agent: a.agent_name, agent_ip: a.agent_ip, computer: a.computer, event_id: a.event_id,\n    mitre_ids: a.mitre_ids, mitre_technique: a.mitre_technique, mitre_tactics: a.mitre_tactics,\n    process: a.process, command_line: a.command_line, registry_key: a.registry_key, registry_value: a.registry_value, user: a.user,\n    ips_public: a.ips_public, ips_private: a.ips_private, hashes: a.hashes, cves: a.cves,\n  };\n  Object.keys(alertInfo).forEach(k => (alertInfo[k] == null || (Array.isArray(alertInfo[k]) && !alertInfo[k].length)) && delete alertInfo[k]);\n\n  out.push({ json: {\n    ...a,\n    enrichment,\n    enrichment_ms: Date.now() - t0,\n    prompt: `LOẠI ĐẦU VÀO: CẢNH BÁO WAZUH\\n\\nCảnh báo gốc:\\n${a.input_text.slice(0, 1500)}\\n\\nTrường đã chuẩn hóa:\\n${JSON.stringify(alertInfo, null, 1)}\\n\\nKẾT QUẢ LÀM GIÀU (đã tra cứu tự động, là dữ kiện chính xác):\\n${enrichment}`,\n  }});\n}\nreturn out;\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1824,
+        272
+      ],
+      "id": "c6948896-d34b-4db1-beff-da07d708178b",
+      "name": "Enrichment TI"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.prompt }}",
+        "options": {
+          "systemMessage": "You are a SOC Tier-1 analyst assistant. Always answer in Vietnamese.\nYou have one tool: knowledge_base (incident response playbooks and internal runbooks; each result has a source_name).\n\nIf the input starts with \"LOẠI ĐẦU VÀO: CÂU HỎI\":\n- Call knowledge_base with the question. Answer in 1-3 sentences and cite the source_name.\n- Do NOT use the incident report format.\n- If the results do not contain the answer, reply exactly: \"Không tìm thấy thông tin này trong cơ sở tri thức.\"\n\nIf the input starts with \"LOẠI ĐẦU VÀO: CẢNH BÁO WAZUH\":\n- The section \"KẾT QUẢ LÀM GIÀU\" contains verified facts already looked up (MITRE ATT&CK, VirusTotal, Shodan, NVD). Use them as-is and quote exact numbers. Do not claim any other lookup.\n- Call knowledge_base once with the MITRE technique name to get severity rules and response steps.\n- Severity, verdict thresholds and response steps must follow knowledge_base results; cite the source_name. If nothing relevant is found, write \"Không tìm thấy Playbook phù hợp\".\n- Recommend actions only; never claim an action was executed.\nOutput:\n1. Tóm tắt sự cố\n2. MITRE ATT&CK: ID, tên, tactic\n3. IoC và kết quả tra cứu\n4. Đánh giá: True Positive / False Positive / Cần điều tra thêm, kèm lý do\n5. Mức độ nghiêm trọng và lý do (ghi nguồn)\n6. Đề xuất xử lý (ghi nguồn)\n7. Cần phê duyệt Active Response: Có/Không\n\nUse only information from the input or tool results. If a field has no data, write \"Không có\".",
+          "maxIterations": 4,
+          "returnIntermediateSteps": true
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        -1680,
+        416
+      ],
+      "id": "c2246f7e-5394-4b99-a867-5f22acdf90e6",
+      "name": "AI Agent"
+    },
+    {
+      "parameters": {
+        "model": "llama3.1:8b",
+        "options": {
+          "temperature": 0,
+          "keepAlive": "30m",
+          "numCtx": 8192
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        -1744,
+        592
+      ],
+      "id": "af54e9f0-bc2a-434a-8134-e60eb1af5025",
+      "name": "Ollama Chat Model",
+      "credentials": {
+        "ollamaApi": {
+          "name": "Ollama account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "retrieve-as-tool",
+        "toolDescription": "Search incident response playbooks and internal runbooks. Use the MITRE technique name, attack type, or the analyst's question as the query. Each result has a source_name.",
+        "chromaCollection": {
+          "__rl": true,
+          "value": "soc_playbooks",
+          "mode": "list",
+          "cachedResultName": "soc_playbooks"
+        },
+        "topK": 6,
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.vectorStoreChromaDB",
+      "typeVersion": 1.3,
+      "position": [
+        -1616,
+        592
+      ],
+      "id": "dbec6b16-7c24-4ab9-abb4-53af24964da8",
+      "name": "knowledge_base",
+      "credentials": {
+        "chromaSelfHostedApi": {
+          "name": "ChromaDB Self-Hosted account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "nomic-embed-text-v2-moe:latest"
+      },
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOllama",
+      "typeVersion": 1,
+      "position": [
+        -1632,
+        736
+      ],
+      "id": "677569ec-8803-4d11-ac30-7d61bc29252c",
+      "name": "Embeddings Ollama",
+      "credentials": {
+        "ollamaApi": {
+          "name": "Ollama account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Ghép báo cáo Agent + dữ kiện alert; tạo hành động đề xuất theo allowlist (không để LLM tự sinh lệnh)\nconst e = $('Enrichment TI').first().json;\nif (!e.is_alert) return [];                       // câu hỏi từ Chat: không gửi Discord\nconst report = ($input.first().json.output || '').trim();\nlet agentId = null;\ntry { agentId = $('Webhook Wazuh').first().json.body?.agent?.id ?? null; } catch (err) {}\n\n// Allowlist: chỉ cho xóa giá trị nằm trong khóa Run/RunOnce\nconst RUN_RE = /^(HKU\\\\[^\\\\]+|HKCU|HKEY_CURRENT_USER|HKLM|HKEY_LOCAL_MACHINE)\\\\SOFTWARE\\\\(WOW6432Node\\\\)?Microsoft\\\\Windows\\\\CurrentVersion\\\\(Run|RunOnce)\\\\[^\\\\]+$/i;\nlet action = null, note = '';\nif (e.rule_id === '100101' && e.registry_key) {\n  if (RUN_RE.test(e.registry_key) && agentId) {\n    action = { type: 'delete_registry_value', agent_id: agentId, key: e.registry_key, value_data: e.registry_value };\n  } else note = 'Khóa Registry ngoài allowlist hoặc thiếu agent ID → không đề xuất thực thi tự động.';\n} else if (e.rule_id === '100102') {\n  note = 'Log đã xóa không thể khôi phục → đề xuất cô lập máy, thu thập log còn lại, leo thang trưởng ca (không thực thi tự động).';\n} else note = 'Không có hành động tự động cho loại cảnh báo này.';\n\nconst head = `🚨 **Wazuh rule ${e.rule_id} (level ${e.rule_level})** | ${e.agent_name || ''} (${e.computer || ''})\\n${e.rule_description || ''}`;\nconst act = action\n  ? `**Hành động đề xuất:** xóa giá trị Registry\\n\\`${action.key}\\`\\n(trỏ tới \\`${action.value_data || ''}\\`)`\n  : `**Hành động đề xuất:** ${note}`;\nconst body = report.length > 1200 ? report.slice(0, 1200) + '\\n…(đã rút gọn)' : report;\n\nreturn [{ json: {\n  needs_approval: !!action,\n  action,\n  message: `${head}\\n────────────\\n${body}\\n────────────\\n${act}`,\n  alert_id: e.rule_id, agent_name: e.agent_name,\n}}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1376,
+        448
+      ],
+      "id": "77609f79-e222-4685-892f-3275e58edef3",
+      "name": "Soạn tin Discord"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "21c8f80c-8a5b-45d2-9038-97a13126234f",
+              "leftValue": "={{ $json.data.approved }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -944,
+        448
+      ],
+      "id": "c86bb4d6-8a8a-4aa3-9b9b-9a1c4123fede",
+      "name": "Đã duyệt"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "459e04a4-fe99-41c6-8477-b4b00c42921d",
+              "leftValue": "={{ $json.needs_approval }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -1216,
+        448
+      ],
+      "id": "c569ed5c-95ac-42da-a933-d83cf7b4e2dd",
+      "name": "Cần duyệt"
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "sendAndWait",
+        "guildId": {
+          "__rl": true,
+          "value": "<DISCORD_GUILD_ID>",
+          "mode": "list",
+          "cachedResultName": "soc-alerts",
+          "cachedResultUrl": "https://discord.com/channels/<DISCORD_GUILD_ID>"
+        },
+        "channelId": {
+          "__rl": true,
+          "value": "<DISCORD_CHANNEL_ID>",
+          "mode": "list",
+          "cachedResultName": "general",
+          "cachedResultUrl": "https://discord.com/channels/<DISCORD_GUILD_ID>/<DISCORD_CHANNEL_ID>"
+        },
+        "message": "={{ $json.message }}",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double",
+            "approveLabel": "✓ Duyệt",
+            "disapproveLabel": "✗ Từ chối"
+          }
+        },
+        "options": {
+          "limitWaitTime": {
+            "values": {
+              "resumeAmount": 30,
+              "resumeUnit": "minutes"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        -1072,
+        304
+      ],
+      "id": "22751a57-5943-427c-b400-f29a444dafe2",
+      "name": "Gửi và chờ duyệt",
+      "webhookId": "a819653a-2a8c-4649-aa0d-8eac67c37845",
+      "credentials": {
+        "discordBotApi": {
+          "name": "Discord Bot account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "guildId": {
+          "__rl": true,
+          "value": "<DISCORD_GUILD_ID>",
+          "mode": "list",
+          "cachedResultName": "soc-alerts",
+          "cachedResultUrl": "https://discord.com/channels/<DISCORD_GUILD_ID>"
+        },
+        "channelId": {
+          "__rl": true,
+          "value": "<DISCORD_CHANNEL_ID>",
+          "mode": "list",
+          "cachedResultName": "general",
+          "cachedResultUrl": "https://discord.com/channels/<DISCORD_GUILD_ID>/<DISCORD_CHANNEL_ID>"
+        },
+        "content": "=⏳ Đã phê duyệt. Gửi lệnh xóa tới agent {{ $('Soạn tin Discord').first().json.action.agent_id }}:\n`{{ $('Soạn tin Discord').first().json.action.key }}`\nWazuh API: {{ $json.message }} (affected: {{ $json.data.total_affected_items }}). Chờ xác minh từ endpoint...",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        -544,
+        656
+      ],
+      "id": "776a2105-2e71-43b8-8c1d-068eb14eff7d",
+      "name": "Discord: đã duyệt",
+      "webhookId": "5447c779-91a4-473a-ab5b-f974160a2e0f",
+      "credentials": {
+        "discordBotApi": {
+          "name": "Discord Bot account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "guildId": {
+          "__rl": true,
+          "value": "<DISCORD_GUILD_ID>",
+          "mode": "list",
+          "cachedResultName": "soc-alerts",
+          "cachedResultUrl": "https://discord.com/channels/<DISCORD_GUILD_ID>"
+        },
+        "channelId": {
+          "__rl": true,
+          "value": "<DISCORD_CHANNEL_ID>",
+          "mode": "list",
+          "cachedResultName": "general",
+          "cachedResultUrl": "https://discord.com/channels/<DISCORD_GUILD_ID>/<DISCORD_CHANNEL_ID>"
+        },
+        "content": "=❌ Từ chối. Ghi nhận False Positive cho alert {{ $('Soạn tin Discord').first().json.alert_id }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        -784,
+        656
+      ],
+      "id": "5ac34dce-bc58-42f0-b2ee-dd33dbe4b50f",
+      "name": "Discord: từ chối",
+      "webhookId": "5eb8440e-2f93-484e-b217-3c4a007af586",
+      "credentials": {
+        "discordBotApi": {
+          "name": "Discord Bot account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "guildId": {
+          "__rl": true,
+          "value": "<DISCORD_GUILD_ID>",
+          "mode": "list",
+          "cachedResultName": "soc-alerts",
+          "cachedResultUrl": "https://discord.com/channels/<DISCORD_GUILD_ID>"
+        },
+        "channelId": {
+          "__rl": true,
+          "value": "<DISCORD_CHANNEL_ID>",
+          "mode": "list",
+          "cachedResultName": "general",
+          "cachedResultUrl": "https://discord.com/channels/<DISCORD_GUILD_ID>/<DISCORD_CHANNEL_ID>"
+        },
+        "content": "={{ $json.message }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        -1072,
+        656
+      ],
+      "id": "60658094-2b62-4802-a8ac-747724b648d9",
+      "name": "Discord: chỉ thông báo",
+      "webhookId": "3fe60998-1391-469a-84ae-c19a219d6d9e",
+      "credentials": {
+        "discordBotApi": {
+          "name": "Discord Bot account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "guildId": {
+          "__rl": true,
+          "value": "<DISCORD_GUILD_ID>",
+          "mode": "list",
+          "cachedResultName": "soc-alerts",
+          "cachedResultUrl": "https://discord.com/channels/<DISCORD_GUILD_ID>"
+        },
+        "channelId": {
+          "__rl": true,
+          "value": "<DISCORD_CHANNEL_ID>",
+          "mode": "list",
+          "cachedResultName": "general",
+          "cachedResultUrl": "https://discord.com/channels/<DISCORD_GUILD_ID>/<DISCORD_CHANNEL_ID>"
+        },
+        "content": "={{ $json.body.rule.id == '100110' ? '✅ **Xác minh từ endpoint: đã xóa thành công**' : '⚠️ **Thực thi thất bại / bị từ chối**' }} trên {{ $json.body.agent.name }}\n`{{ $json.body.full_log }}`",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        -1984,
+        608
+      ],
+      "id": "42367f26-c986-4cd9-a09c-ae61bdadfba2",
+      "name": "Discord: kết quả xác minh",
+      "webhookId": "951c68db-b9e7-4365-bc56-22d8d644ff3e",
+      "credentials": {
+        "discordBotApi": {
+          "name": "Discord Bot account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://192.168.2.128:55000/security/user/authenticate?raw=true",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "options": {
+          "allowUnauthorizedCerts": true,
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "outputPropertyName": "token"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -784,
+        304
+      ],
+      "id": "e8c0bddc-0d43-4e38-8a8d-19d276037358",
+      "name": "Wazuh API: lấy token",
+      "credentials": {
+        "httpBasicAuth": {
+          "name": "Unnamed credential"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "=https://192.168.2.128:55000/active-response?agents_list={{ $('Soạn tin Discord').first().json.action.agent_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ command: '!remove-runkey.cmd', arguments: [$('Soạn tin Discord').first().json.action.key] }) }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -544,
+        304
+      ],
+      "id": "cecc25ee-6544-4ac3-86f1-5fc4497a8107",
+      "name": "Wazuh API: chạy AR"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "de5386dd-444d-42e5-a4f4-2fc247e4ffb2",
+              "leftValue": "={{ ['100110','100111'].includes(String($json.body?.rule?.id)) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -2176,
+        400
+      ],
+      "id": "9c104975-e69e-47fb-b7e9-5435602fa1dd",
+      "name": "Kết quả ActiveResponse"
+    },
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "mode": "list",
+          "value": "public"
+        },
+        "table": {
+          "__rl": true,
+          "value": "incidents",
+          "mode": "list",
+          "cachedResultName": "incidents"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "needs_approval": "={{ $json.needs_approval }}",
+            "rule_level": "={{ $('Enrichment TI').first().json.rule_level }}",
+            "alert_time": "={{ $('Webhook Wazuh').first().json.body.timestamp }}",
+            "rule_id": "={{ $('Enrichment TI').first().json.rule_id }}",
+            "rule_description": "={{ $('Enrichment TI').first().json.rule_description }}",
+            "agent_name": "={{ $('Enrichment TI').first().json.agent_name }}",
+            "computer": "={{ $('Enrichment TI').first().json.computer }}",
+            "mitre_ids": "={{ $('Enrichment TI').first().json.mitre_ids.join(', ') }}",
+            "registry_key": "={{ $('Enrichment TI').first().json.registry_key }}",
+            "registry_value": "={{ $('Enrichment TI').first().json.registry_value }}",
+            "report": "={{ $('AI Agent').first().json.output }}",
+            "proposed_action": "={{ $json.action ? 'delete_registry_value' : 'notify_only' }}",
+            "decision": "={{ $json.needs_approval ? 'pending' : 'notify_only' }}"
+          },
+          "matchingColumns": [
+            "id"
+          ],
+          "schema": [
+            {
+              "id": "id",
+              "displayName": "id",
+              "required": false,
+              "defaultMatch": true,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "alert_time",
+              "displayName": "alert_time",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "received_at",
+              "displayName": "received_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "rule_id",
+              "displayName": "rule_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "rule_level",
+              "displayName": "rule_level",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "rule_description",
+              "displayName": "rule_description",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "agent_name",
+              "displayName": "agent_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "computer",
+              "displayName": "computer",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "mitre_ids",
+              "displayName": "mitre_ids",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "registry_key",
+              "displayName": "registry_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "registry_value",
+              "displayName": "registry_value",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "report",
+              "displayName": "report",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "proposed_action",
+              "displayName": "proposed_action",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "needs_approval",
+              "displayName": "needs_approval",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "decision",
+              "displayName": "decision",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "decided_at",
+              "displayName": "decided_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "ar_status",
+              "displayName": "ar_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": true
+            },
+            {
+              "id": "ar_verified_at",
+              "displayName": "ar_verified_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true,
+              "removed": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -1248,
+        592
+      ],
+      "id": "d73ccb0e-78fb-4cb0-8352-a6450b4a89aa",
+      "name": "Ghi lại incident",
+      "credentials": {
+        "postgres": {
+          "name": "Postgres account 3"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE incidents SET decision = $1, decided_at = now()\nWHERE id = (SELECT id FROM incidents WHERE registry_key = $2 AND decision = 'pending'\n            ORDER BY id DESC LIMIT 1);",
+        "options": {
+          "queryReplacement": "={{ $json.data.approved ? 'approved' : 'rejected' }},{{ $('Soạn tin Discord').first().json.action.key }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -912,
+        176
+      ],
+      "id": "9c2b37ce-2b0b-4192-8cae-e732ba357611",
+      "name": "Ghi quyết định",
+      "credentials": {
+        "postgres": {
+          "name": "Postgres account 3"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE incidents SET ar_status = $1, ar_verified_at = now()\nWHERE id = (SELECT id FROM incidents WHERE registry_key = $2 AND decision = 'approved'\n            AND ar_status IS NULL ORDER BY id DESC LIMIT 1);",
+        "options": {
+          "queryReplacement": "={{ $json.body.rule.id == '100110' ? 'SUCCESS' : 'FAILED' }},{{ ($json.body.full_log.match(/(HK[A-Z_]*\\\\\\S+)/) || [])[1] }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -1968,
+        432
+      ],
+      "id": "c4612251-a58d-4b5c-82d4-f4e3ac902801",
+      "name": "Ghi kết quả ActiveResponse",
+      "credentials": {
+        "postgres": {
+          "name": "Postgres account 3"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Chat (test thủ công)": {
+      "main": [
+        [
+          {
+            "node": "Chuẩn hóa alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Wazuh": {
+      "main": [
+        [
+          {
+            "node": "Kết quả ActiveResponse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chuẩn hóa alert": {
+      "main": [
+        [
+          {
+            "node": "Enrichment TI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enrichment TI": {
+      "main": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "knowledge_base": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings Ollama": {
+      "ai_embedding": [
+        [
+          {
+            "node": "knowledge_base",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent": {
+      "main": [
+        [
+          {
+            "node": "Soạn tin Discord",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Soạn tin Discord": {
+      "main": [
+        [
+          {
+            "node": "Cần duyệt",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Ghi lại incident",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Đã duyệt": {
+      "main": [
+        [
+          {
+            "node": "Wazuh API: lấy token",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Discord: từ chối",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cần duyệt": {
+      "main": [
+        [
+          {
+            "node": "Gửi và chờ duyệt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Discord: chỉ thông báo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gửi và chờ duyệt": {
+      "main": [
+        [
+          {
+            "node": "Đã duyệt",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Ghi quyết định",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wazuh API: lấy token": {
+      "main": [
+        [
+          {
+            "node": "Wazuh API: chạy AR",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wazuh API: chạy AR": {
+      "main": [
+        [
+          {
+            "node": "Discord: đã duyệt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Kết quả ActiveResponse": {
+      "main": [
+        [
+          {
+            "node": "Discord: kết quả xác minh",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Ghi kết quả ActiveResponse",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Chuẩn hóa alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "nodeGroups": [],
+  "tags": []
+}

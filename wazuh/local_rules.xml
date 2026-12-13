@@ -1,0 +1,40 @@
+<!--
+  Luật tùy chỉnh của đồ án, đặt trong /var/ossec/etc/rules/local_rules.xml của Wazuh Manager
+  (Dashboard -> Server management -> Rules -> Custom rules -> local_rules.xml).
+  100101, 100102: nâng mức hai luật gốc lên 12 và gắn mã ATT&CK cho hai kịch bản thực nghiệm.
+  100110, 100111: nhận dòng nhật ký do script Active Response remove-runkey ghi trên Endpoint,
+  dùng làm cảnh báo xác minh kết quả thực thi.
+-->
+<group name="do_an,">
+
+  <!-- Thực nghiệm 1: Sysmon EID 13 sửa khóa Registry Run (luật gốc 92302, level 6) -->
+  <rule id="100101" level="12">
+    <if_sid>92302</if_sid>
+    <description>Persistence: Registry Run key modified on $(win.system.computer)</description>
+    <mitre>
+      <id>T1547.001</id>
+    </mitre>
+  </rule>
+
+  <!-- Thực nghiệm 2: Security EID 1102 xóa nhật ký (luật gốc 63103, level 5, chỉ gắn T1070) -->
+  <!-- ATT&CK v19 đã thay T1070.001 bằng T1685.005; Wazuh 4.11 vẫn dùng mã cũ -->
+  <rule id="100102" level="12">
+    <if_sid>63103</if_sid>
+    <description>Defense Evasion: Security event log cleared by $(win.logFileCleared.subjectUserName)</description>
+    <mitre>
+      <id>T1070.001</id>
+    </mitre>
+  </rule>
+
+  <!-- Kết quả Active Response, đọc từ active-response\active-responses.log trên agent -->
+  <rule id="100110" level="10">
+    <match>remove-runkey: SUCCESS</match>
+    <description>Active Response remove-runkey: Registry Run value removed and verified</description>
+  </rule>
+
+  <rule id="100111" level="10">
+    <match>remove-runkey: FAILED|remove-runkey: REJECTED</match>
+    <description>Active Response remove-runkey: failed or rejected by allowlist</description>
+  </rule>
+
+</group>

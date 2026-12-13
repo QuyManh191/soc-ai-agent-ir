@@ -1,0 +1,8 @@
+# Bí mật và tệp cục bộ
+.env
+*.key
+*.pem
+credentials*.json
+__pycache__/
+*.pyc
+*.zip

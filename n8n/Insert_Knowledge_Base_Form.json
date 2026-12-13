@@ -1,0 +1,392 @@
+{
+  "name": "Insert Knowledge Base (Form)",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Nạp tài liệu vào Knowledge Base SOC",
+        "formDescription": "Upload file (PDF, DOCX, MD, TXT, CSV, JSON, HTML, EPUB) và/hoặc dán URL (mỗi dòng 1 URL). Link github.com/.../blob/... sẽ tự đổi sang raw.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Tài liệu",
+              "fieldType": "file",
+              "acceptFileTypes": ".pdf,.docx,.md,.markdown,.txt,.log,.csv,.json,.html,.htm,.xml,.yml,.yaml,.epub"
+            },
+            {
+              "fieldLabel": "URL",
+              "fieldType": "textarea",
+              "placeholder": "https://raw.githubusercontent.com/.../README.md"
+            },
+            {
+              "fieldLabel": "Danh mục",
+              "fieldType": "dropdown",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "Playbook"
+                  },
+                  {
+                    "option": "Runbook nội bộ"
+                  },
+                  {
+                    "option": "Threat Report"
+                  },
+                  {
+                    "option": "Tài liệu kỹ thuật"
+                  },
+                  {
+                    "option": "Khác"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [
+        -1120,
+        96
+      ],
+      "id": "53ffdd94-8829-4723-94a3-cdb432490126",
+      "name": "Form nạp tài liệu",
+      "webhookId": "e6fbbfc4-f654-4b79-ad6d-9255a8c10f6f"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Gom mọi file upload từ Form thành 1 item / 1 file, binary key thống nhất = 'data'\nconst MIME = {\n  pdf: 'application/pdf',\n  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',\n  csv: 'text/csv',\n  json: 'application/json',\n  epub: 'application/epub+zip'\n};\nconst TEXT = ['md', 'markdown', 'txt', 'log', 'html', 'htm', 'xml', 'yml', 'yaml'];\n\nfunction fixMime(bin, name) {\n  const ext = (name.split('?')[0].split('.').pop() || '').toLowerCase();\n  if (MIME[ext]) bin.mimeType = MIME[ext];\n  else if (TEXT.includes(ext) || (bin.mimeType || '').startsWith('text/')) bin.mimeType = 'text/plain';\n  else return false; // định dạng không hỗ trợ\n  return true;\n}\n\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  const category = j['Danh mục'] || 'Khác';\n  for (const [key, bin] of Object.entries(item.binary ?? {})) {\n    const name = bin.fileName || key;\n    if (!fixMime(bin, name)) continue;\n    out.push({\n      json: {\n        source_type: 'form_upload',\n        source_name: name,\n        category,\n        ingested_at: new Date().toISOString(),\n        is_pdf: bin.mimeType === 'application/pdf'\n      },\n      binary: { data: bin }\n    });\n  }\n}\nreturn out;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -944,
+        336
+      ],
+      "id": "63b90f06-0f7d-46fc-8077-ea9bb082968c",
+      "name": "Chuẩn hóa file upload"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Tách ô URL trên form thành từng item; tự đổi link github blob -> raw\nconst out = [];\nfor (const item of $input.all()) {\n  const raw = item.json['URL'] || '';\n  const category = item.json['Danh mục'] || 'Khác';\n  for (const line of raw.split(/\\r?\\n/)) {\n    let url = line.trim();\n    if (!/^https?:\\/\\//i.test(url)) continue;\n    const m = url.match(/^https:\\/\\/github\\.com\\/([^/]+)\\/([^/]+)\\/blob\\/(.+)$/i);\n    if (m) url = `https://raw.githubusercontent.com/${m[1]}/${m[2]}/${m[3]}`;\n    out.push({ json: { url, source_type: 'url', category } });\n  }\n}\nreturn out;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -976,
+        -80
+      ],
+      "id": "c1deddb7-138e-46f8-96a0-d8dbf4c39fdb",
+      "name": "Tách URL từ form"
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -928,
+        80
+      ],
+      "id": "de0f47f7-0de8-4693-a83b-e4a1902b2280",
+      "name": "Tải tài liệu từ URL",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Gắn lại metadata nguồn cho file vừa tải; bỏ qua URL lỗi / định dạng không hỗ trợ\nconst MIME = {\n  pdf: 'application/pdf',\n  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',\n  csv: 'text/csv',\n  json: 'application/json',\n  epub: 'application/epub+zip'\n};\nconst TEXT = ['md', 'markdown', 'txt', 'log', 'html', 'htm', 'xml', 'yml', 'yaml'];\n\nfunction fixMime(bin, name) {\n  const ext = (name.split('?')[0].split('.').pop() || '').toLowerCase();\n  if (MIME[ext]) bin.mimeType = MIME[ext];\n  else if (TEXT.includes(ext) || (bin.mimeType || '').startsWith('text/')) bin.mimeType = 'text/plain';\n  else return false;\n  return true;\n}\n\nconst out = [];\n$input.all().forEach((item, i) => {\n  const bin = item.binary?.data;\n  if (!bin) return;\n  const src = $('Tách URL từ form').itemMatching(i).json;\n  if (!fixMime(bin, decodeURIComponent(src.url))) return;\n  out.push({\n    json: {\n      source_type: src.source_type,\n      source_name: src.url,\n      category: src.category,\n      ingested_at: new Date().toISOString(),\n      is_pdf: bin.mimeType === 'application/pdf'\n    },\n    binary: { data: bin }\n  });\n});\nreturn out;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -768,
+        -80
+      ],
+      "id": "b00df979-6aa8-4e34-9561-e90d953430d4",
+      "name": "Gắn metadata URL"
+    },
+    {
+      "parameters": {
+        "mode": "insert",
+        "chromaCollection": {
+          "__rl": true,
+          "mode": "list",
+          "value": "soc_playbooks"
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.vectorStoreChromaDB",
+      "typeVersion": 1.3,
+      "position": [
+        -464,
+        176
+      ],
+      "id": "df4ef598-4810-4eb9-b7e5-94c1310fbd5b",
+      "name": "Chroma Vector Store",
+      "credentials": {
+        "chromaSelfHostedApi": {
+          "name": "ChromaDB Self-Hosted account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "nomic-embed-text-v2-moe:latest"
+      },
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOllama",
+      "typeVersion": 1,
+      "position": [
+        -592,
+        352
+      ],
+      "id": "88c3875b-76bf-426b-85fe-6096375906fb",
+      "name": "Embeddings Ollama",
+      "credentials": {
+        "ollamaApi": {
+          "name": "Ollama account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "dataType": "binary",
+        "options": {
+          "splitPages": false,
+          "metadata": {
+            "metadataValues": [
+              {
+                "name": "source_type",
+                "value": "={{ $json.source_type }}"
+              },
+              {
+                "name": "source_name",
+                "value": "={{ $json.source_name }}"
+              },
+              {
+                "name": "category",
+                "value": "={{ $json.category }}"
+              },
+              {
+                "name": "ingested_at",
+                "value": "={{ $json.ingested_at }}"
+              }
+            ]
+          }
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.documentDefaultDataLoader",
+      "typeVersion": 1.1,
+      "position": [
+        -336,
+        352
+      ],
+      "id": "f3df4c3e-92ca-4e9a-93cf-aa8635cc6e75",
+      "name": "Default Data Loader"
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        -528,
+        -80
+      ],
+      "id": "d611fc85-1b0e-449e-8725-0b451a010ef2",
+      "name": "Đọc chữ từ PDF",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// PDF -> văn bản thuần (text/plain) để Data Loader không gắn metadata lồng nhau (pdf.info, loc.pageNumber)\n// mà ChromaDB từ chối. Metadata nguồn lấy lại từ node \"Là PDF?\".\nconst out = [];\nconst items = $input.all();\nfor (let i = 0; i < items.length; i++) {\n  const src = $('PDF?').itemMatching(i).json;\n  const text = (items[i].json.text || '').replace(/\\u0000/g, '').trim();\n  if (!text) continue; // PDF scan / lỗi đọc -> bỏ qua\n  const fileName = decodeURIComponent((src.source_name || 'tai_lieu').split('/').pop()) + '.txt';\n  const bin = await this.helpers.prepareBinaryData(Buffer.from(text, 'utf8'), fileName, 'text/plain');\n  out.push({\n    json: {\n      source_type: src.source_type,\n      source_name: src.source_name,\n      category: src.category,\n      ingested_at: src.ingested_at,\n      is_pdf: false\n    },\n    binary: { data: bin }\n  });\n}\nreturn out;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -384,
+        -64
+      ],
+      "id": "6d344f9b-6ea6-49dc-a80a-1225ef43a161",
+      "name": "PDF sang văn bản"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "998242a6-5768-4755-8bb3-22cdfdb61bd9",
+              "leftValue": "={{ $json.is_pdf }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -736,
+        128
+      ],
+      "id": "9366f5ca-14ee-418a-8d57-ae2f268dc6a2",
+      "name": "PDF?"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Form nạp tài liệu": {
+      "main": [
+        [
+          {
+            "node": "Chuẩn hóa file upload",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Tách URL từ form",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tách URL từ form": {
+      "main": [
+        [
+          {
+            "node": "Tải tài liệu từ URL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tải tài liệu từ URL": {
+      "main": [
+        [
+          {
+            "node": "Gắn metadata URL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gắn metadata URL": {
+      "main": [
+        [
+          {
+            "node": "PDF?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chuẩn hóa file upload": {
+      "main": [
+        [
+          {
+            "node": "PDF?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings Ollama": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Chroma Vector Store",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Default Data Loader": {
+      "ai_document": [
+        [
+          {
+            "node": "Chroma Vector Store",
+            "type": "ai_document",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Đọc chữ từ PDF": {
+      "main": [
+        [
+          {
+            "node": "PDF sang văn bản",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PDF sang văn bản": {
+      "main": [
+        [
+          {
+            "node": "Chroma Vector Store",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PDF?": {
+      "main": [
+        [
+          {
+            "node": "Đọc chữ từ PDF",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Chroma Vector Store",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "meta": {},
+  "nodeGroups": [],
+  "tags": []
+}
