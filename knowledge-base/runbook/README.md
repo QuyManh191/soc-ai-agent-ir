@@ -1,6 +1,5 @@
 # Runbook nội bộ
 
-Đặt tệp `RB-WIN-PERSIST-01_Runbook_noi_bo.md` vào thư mục này.
 
 Đây là runbook giả lập cho hai kỹ thuật T1547.001 và T1070.001, chứa các quy định riêng không có trong playbook công khai, dùng để kiểm thử khả năng truy xuất và hallucination của Agent:
 
